@@ -12,9 +12,18 @@ Between them every step is covered, but **no single host has run the whole thing
 — the Fedora box predates the `husk` service account (step 1b), and the Ubuntu box
 has not done vfio (step 5). Both gaps are called out where they occur.
 
-It is written to be mechanically translatable into an **Ansible playbook** — each
-step notes whether it needs root and is idempotent. See the project memory
-`deferred-ansible-host-provisioning` for the agreed scope (steps 1–4 only).
+**Steps 1–4 are automated** by `ansible/host-setup.yml` — run it rather than
+typing them, then do the [verification checklist](#verification-checklist-stage-0-done)
+by hand from the control machine:
+
+```bash
+just host-setup HOST -u ADMIN -K          # ADMIN = a sudo-capable login, never husk
+```
+
+It branches on OS family, is idempotent, and installs huskd's key from
+`secrets/id_ed25519.pub`. The steps below remain the spec it encodes (and the
+reference for step 5, which it does not do). See
+[Automation notes](#automation-notes-for-the-ansible-playbook).
 
 > The VFIO/IOMMU groundwork (GPU isolated in its own IOMMU group, bound to
 > `vfio-pci`) was validated separately in `gpu-passthrough-poc-findings.md`.
@@ -43,13 +52,14 @@ the callout under step 1.
 
 ```bash
 sudo dnf install -y qemu-kvm libvirt virt-install guestfs-tools \
-                    mkisofs            # or: genisoimage (the backend uses either)
+                    xorriso            # provides mkisofs; or genisoimage (the backend uses either)
 sudo systemctl enable --now virtqemud.socket virtnetworkd.socket virtstoraged.socket
 ```
 
 `guestfs-tools` provides `virt-customize` (used to build the golden image in
 `build-golden-image.sh`). The backend's seed-ISO step auto-selects whichever of
-`genisoimage`/`mkisofs` is present.
+`genisoimage`/`mkisofs` is present. `mkisofs` is a *command*, not a package name —
+on Fedora 42 `dnf install mkisofs` finds nothing; `xorriso` provides it.
 
 > **EL9-family diverges on the emulator binary path (confirmed on AlmaLinux 9)** —
 > nothing to do on the host, huskd handles it. Fedora's `qemu-kvm` install pulls in
@@ -506,11 +516,23 @@ ls -l /dev/kvm                       # absent ⇒ TCG emulation, very slow
 
 ## Automation notes (for the Ansible playbook)
 
+Implemented as `ansible/host-setup.yml` (`just host-setup`). Tested in systemd
+containers on Ubuntu 22.04 (libvirt 8.0, monolithic) and Fedora 42 (modular):
+second run reports `changed=0`, and on Fedora removing the polkit rule reproduces
+the step-2 "no polkit agent" error. Not yet run against real hardware. Two things
+the hand procedure never surfaced:
+
+- the `virt_*` modules need **`python3-lxml`** on the host, as well as
+  `python3-libvirt`;
+- they act on `state` and **ignore `autostart` in the same task**, and
+  `command: build` reports a change on every run — so the playbook creates the pool
+  dir itself (owned by `husk`) and sets each pool/network property in its own task.
+
 Map of steps → tasks, with the root/idempotency notes that matter for automation:
 
 | Step | Ansible-ish | Root | Idempotent | Gotcha |
 |---|---|---|---|---|
-| 1 packages | `ansible.builtin.package`, `systemd_service` | yes | yes | Fedora: enable the **modular** `.socket` units. Debian: `libvirt-daemon-system` self-enables. `python3-libvirt` is needed for the `virt_*` modules below |
+| 1 packages | `ansible.builtin.package`, `systemd_service` | yes | yes | Fedora: enable the **modular** `.socket` units. Debian: `libvirt-daemon-system` self-enables. `python3-libvirt` + `python3-lxml` are needed for the `virt_*` modules below |
 | 1b account | `ansible.builtin.user` + `ansible.posix.authorized_key` | yes | yes | omit `password` (leaves `!` = no password auth); a real shell, no sudo; `authorized_key` is idempotent by key content |
 | 2 RW access | Fedora: `copy` of `50-husk-libvirt.rules`. Debian: `groups: libvirt` on the user | yes | yes | **the lever differs by family** — polkit on Fedora, socket group on Debian (`auth_unix_rw = "none"`). Do NOT ship the polkit rule to Debian |
 | 3 pool | `community.libvirt.virt_pool` + `file` (owner) | yes | yes | **chown the target dir to the `husk` user** after build |

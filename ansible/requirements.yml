@@ -1,0 +1,5 @@
+# Collections host-setup.yml needs on the CONTROL machine (`just host-setup`
+# installs them). The managed host needs python3-libvirt instead — step 1.
+collections:
+  - name: community.libvirt
+  - name: ansible.posix

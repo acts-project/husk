@@ -922,6 +922,19 @@ openstack-whoami *profiles:
     fi
     uv run python scripts/openstack-whoami.py {{profiles}}
 
+# ── libvirt hosts ───────────────────────────────────────────────────────────
+
+# Steps 1–4 of scripts/host-setup.md (packages, husk account + key, libvirt RW,
+# pool, network) as ansible/host-setup.yml. Connects as an ADMIN login, never as
+# husk; flags pass through to ansible-playbook, e.g.
+#   just host-setup acts-gpu-ci-2 -u admin -K
+#   just host-setup acts-gpu-ci-2 -u admin -K --check --diff
+# Then run the verification checklist in scripts/host-setup.md from here.
+# Prepare a libvirt VM-host for husk (steps 1–4; idempotent).
+host-setup host *flags:
+    ansible-galaxy collection install -r ansible/requirements.yml
+    ansible-playbook -i '{{host}},' ansible/host-setup.yml {{flags}}
+
 # ── dev ─────────────────────────────────────────────────────────────────────
 
 # Run the test suite (extra args pass through to pytest).

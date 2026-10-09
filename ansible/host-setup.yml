@@ -1,0 +1,191 @@
+# libvirt VM-host setup — steps 1–4 of scripts/host-setup.md, which stays the
+# spec: every task names the step it encodes, and the "why" lives there.
+#
+# Out of scope, deliberately: step 5 (vfio — kernel cmdline + reboot, host
+# provisioning rather than libvirt setup) and step 6 (huskd delivers goldens
+# itself from `image_ref`).
+#
+# Connect as a privileged ADMIN login, never as `husk`: that account has no
+# password and no sudo, so it is this playbook's output, not its credential.
+#
+#   just host-setup HOST -u ADMIN -K
+#
+# Idempotent — re-run after changing the key or the package list.
+- name: Prepare a husk libvirt VM-host
+  hosts: all
+  become: true
+
+  vars:
+    husk_user: husk
+    husk_pool_name: husk
+    husk_pool_path: /var/lib/libvirt/images/husk
+    # The PUBLIC half of the key huskd holds (secrets/id_ed25519 on the control
+    # machine, the huskd-ssh Secret in k8s).
+    husk_ssh_pubkey_file: "{{ playbook_dir }}/../secrets/id_ed25519.pub"
+
+  pre_tasks:
+    - name: Supported OS family
+      ansible.builtin.assert:
+        that: ansible_os_family in ['RedHat', 'Debian']
+        fail_msg: >-
+          {{ ansible_os_family }} is not covered by scripts/host-setup.md
+          (Fedora/EL or Ubuntu/Debian only)
+
+  tasks:
+    # ── 1. packages ───────────────────────────────────────────────────────────
+    # python3-libvirt + python3-lxml are for the community.libvirt modules in
+    # steps 3–4, which import both on the host. guestfs-tools is dropped: it only builds images by
+    # hand, which a host never does (step 6). On Fedora/EL `mkisofs` is not a
+    # package name (Fedora 42: "No package mkisofs available"); xorriso provides
+    # /usr/bin/mkisofs and ships on EL too.
+
+    - name: "1. Packages (Fedora/EL)"
+      when: ansible_os_family == 'RedHat'
+      ansible.builtin.dnf:
+        name: [qemu-kvm, libvirt, virt-install, xorriso, curl, python3-libvirt, python3-lxml]
+        state: present
+
+    - name: "1. Modular libvirt sockets (Fedora/EL)"
+      when: ansible_os_family == 'RedHat'
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [virtqemud.socket, virtnetworkd.socket, virtstoraged.socket]
+
+    # libvirt-daemon-system installs AND enables the sockets itself.
+    - name: "1. Packages (Ubuntu/Debian)"
+      when: ansible_os_family == 'Debian'
+      ansible.builtin.apt:
+        name:
+          - qemu-system-x86
+          - libvirt-daemon-system
+          - libvirt-clients
+          - virtinst
+          - genisoimage
+          - curl
+          - python3-libvirt
+          - python3-lxml
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    # ── 1b. the husk service account ──────────────────────────────────────────
+    # No `password`: leaves `!` in /etc/shadow, so key auth only. No sudo. A
+    # real shell, since the backend runs commands over SSH.
+
+    - name: "1b. husk account"
+      ansible.builtin.user:
+        name: "{{ husk_user }}"
+        shell: /bin/bash
+        create_home: true
+
+    # exclusive: this file holds exactly huskd's key, so rotating the key in
+    # secrets/ and re-running drops the old one.
+    - name: "1b. huskd's public key"
+      ansible.posix.authorized_key:
+        user: "{{ husk_user }}"
+        key: "{{ lookup('ansible.builtin.file', husk_ssh_pubkey_file) }}"
+        exclusive: true
+
+    # ── 2. read-write libvirt access ──────────────────────────────────────────
+    # The lever differs by family: polkit on Fedora/EL (socket is world-writable),
+    # socket group on Debian (auth_unix_rw = "none"). Never ship the rule to Debian.
+
+    - name: "2. polkit rule granting libvirt RW (Fedora/EL)"
+      when: ansible_os_family == 'RedHat'
+      ansible.builtin.copy:
+        dest: /etc/polkit-1/rules.d/50-husk-libvirt.rules
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          polkit.addRule(function(action, subject) {
+              if (action.id == "org.libvirt.unix.manage" &&
+                  subject.user == "{{ husk_user }}") {
+                  return polkit.Result.YES;
+              }
+          });
+
+    - name: "2. libvirt group membership (Ubuntu/Debian)"
+      when: ansible_os_family == 'Debian'
+      ansible.builtin.user:
+        name: "{{ husk_user }}"
+        groups: libvirt
+        append: true
+
+    # ── 3. storage pool ───────────────────────────────────────────────────────
+    # The dir is created here, owned by husk, instead of via `pool-build`: build
+    # makes it root:root 0711 (and the module reports every build as a change),
+    # and a dir pool only needs the path to exist to start.
+
+    - name: "3. Pool dir, writable by husk"
+      ansible.builtin.file:
+        path: "{{ husk_pool_path }}"
+        state: directory
+        owner: "{{ husk_user }}"
+        group: "{{ husk_user }}"
+        mode: "0755"
+
+    # virt_pool/virt_net act on `state` and return, ignoring `autostart` in the
+    # same task — hence one task per property.
+    - name: "3. Pool defined"
+      community.libvirt.virt_pool:
+        name: "{{ husk_pool_name }}"
+        state: present
+        xml: |
+          <pool type='dir'>
+            <name>{{ husk_pool_name }}</name>
+            <target><path>{{ husk_pool_path }}</path></target>
+          </pool>
+
+    - name: "3. Pool active"
+      community.libvirt.virt_pool:
+        name: "{{ husk_pool_name }}"
+        state: active
+
+    - name: "3. Pool autostart"
+      community.libvirt.virt_pool:
+        name: "{{ husk_pool_name }}"
+        autostart: true
+
+    # ── 4. default NAT network ────────────────────────────────────────────────
+
+    - name: "4. default network active"
+      community.libvirt.virt_net:
+        name: default
+        state: active
+
+    - name: "4. default network autostart"
+      community.libvirt.virt_net:
+        name: default
+        autostart: true
+
+    # ── host-side sanity ──────────────────────────────────────────────────────
+    # As husk, through a login shell: PATH and group membership are what the
+    # backend will see. This does NOT replace the verification checklist in
+    # host-setup.md — that runs over qemu+ssh from the control machine, which is
+    # the only place a polkit/group failure actually shows.
+
+    - name: "Check: husk has the tools the backend shells out to"
+      ansible.builtin.command:
+        argv:
+          - su
+          - "-"
+          - "{{ husk_user }}"
+          - "-c"
+          - >-
+            command -v qemu-img curl rm
+            && { command -v genisoimage || command -v mkisofs; }
+            && { command -v virt-ssh-helper || command -v nc; }
+      changed_when: false
+
+    - name: "Check: husk has libvirt RW"
+      ansible.builtin.command:
+        argv:
+          - su
+          - "-"
+          - "{{ husk_user }}"
+          - "-c"
+          - virsh -c qemu:///system pool-info {{ husk_pool_name }}
+      changed_when: false
