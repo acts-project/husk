@@ -13,11 +13,12 @@ Between them every step is covered, but **no single host has run the whole thing
 has not done vfio (step 5). Both gaps are called out where they occur.
 
 **Steps 1–4 are automated** by `ansible/host-setup.yml` — run it rather than
-typing them, then do the [verification checklist](#verification-checklist-stage-0-done)
-by hand from the control machine:
+typing them, then run the [verification checklist](#verification-checklist-stage-0-done)
+from the control machine:
 
 ```bash
 just host-setup HOST -u ADMIN -K          # ADMIN = a sudo-capable login, never husk
+just host-verify HOST                     # over ssh as husk, with secrets/id_ed25519
 ```
 
 It branches on OS family, is idempotent, and installs huskd's key from
@@ -291,6 +292,11 @@ why `0440` not `0600`, the three things in the pod that shell out to `ssh`):
 Run these **from the control machine, over SSH** — not as `sudo virsh` on the host.
 Every failure mode steps 1–4 can leave behind (polkit/group, pool-dir ownership)
 appears only on a *headless remote* connection; a local root shell proves nothing.
+
+`just host-verify HOST [USER] [KEY]` runs all of these (defaults: `husk`,
+`secrets/id_ed25519`) using exactly that key — no `~/.ssh/config` alias needed —
+and also warns if `HOST` is missing from `secrets/known_hosts`, i.e. if the pod
+would refuse it. The commands it encodes:
 
 ```bash
 # from the control machine:

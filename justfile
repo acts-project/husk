@@ -935,6 +935,53 @@ host-setup host *flags:
     ansible-galaxy collection install -r ansible/requirements.yml
     ansible-playbook -i '{{host}},' ansible/host-setup.yml {{flags}}
 
+# Runs over SSH from HERE, as huskd would: the polkit/group and pool-dir failures
+# only show on a headless remote connection, never in a root shell on the host.
+# Both channels (plain ssh and libvirt's qemu+ssh) use exactly `key` with
+# IdentitiesOnly + BatchMode, so no ~/.ssh/config alias is needed and an agent
+# key can't mask a missing authorized_keys entry. Host keys come from your own
+# known_hosts; whether the POD will trust the host is reported separately.
+# Run the scripts/host-setup.md verification checklist against a libvirt VM-host.
+host-verify host user="husk" key="secrets/id_ed25519":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    key="$(cd "$(dirname {{quote(key)}})" && pwd)/$(basename {{quote(key)}})"
+    [ -r "$key" ] || { echo "no such key: {{key}}" >&2; exit 2; }
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    # libvirt runs `command` in place of ssh, so the options ride along on the URI.
+    printf '#!/bin/sh\nexec ssh -i "%s" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "$@"\n' "$key" > "$tmp/ssh"
+    chmod +x "$tmp/ssh"
+    rssh() { "$tmp/ssh" {{quote(user + "@" + host)}} "$@"; }
+    uri="qemu+ssh://{{user}}@{{host}}/system?command=$tmp/ssh"
+    fails=0
+    check() {  # check LABEL CMD... — pass/fail line; CMD's output only on failure
+        local label=$1 out; shift
+        if out=$("$@" 2>&1); then echo "ok    $label"; return; fi
+        echo "FAIL  $label"; fails=$((fails+1))
+        [ -n "$out" ] && sed 's/^/        /' <<<"$out"
+    }
+    info() {  # info pool-info|net-info NAME FIELD — FIELD and Autostart both say yes/running
+        local out; out=$(virsh -c "$uri" "$1" "$2") || return 1
+        grep -qE "^$3" <<<"$out" && grep -qE "^Autostart: +yes" <<<"$out" || { echo "$out"; return 1; }
+    }
+    check "ssh as {{user}} with $(basename "$key")" rssh true
+    [ $fails -eq 0 ] || { echo "cannot log in — nothing else can pass"; exit 1; }
+    # Debian-family grants RW by socket group (step 2); Fedora/EL by polkit, no group.
+    check "libvirt group (Ubuntu/Debian only)" rssh 'id -nG | grep -qw libvirt || { test ! -e /etc/debian_version || { id -nG; exit 1; }; }'
+    check "libvirt read-write over qemu+ssh" virsh -c "$uri" list --all
+    check "pool husk running + autostart" info pool-info husk "State: +running"
+    check "network default active + autostart" info net-info default "Active: +yes"
+    pool_dir=$(virsh -c "$uri" pool-dumpxml husk 2>/dev/null | sed -n 's:.*<path>\(.*\)</path>.*:\1:p' | head -1)
+    check "pool dir ${pool_dir:-?} writable by {{user}}" rssh "test -n '$pool_dir' && touch '$pool_dir/.husk-verify' && rm '$pool_dir/.husk-verify'"
+    check "qemu-img, curl, rm, genisoimage|mkisofs on {{user}}'s PATH" rssh 'command -v qemu-img curl rm && { command -v genisoimage || command -v mkisofs; }'
+    if ssh-keygen -F {{quote(host)}} -f secrets/known_hosts >/dev/null 2>&1; then
+        echo "ok    {{host}} in secrets/known_hosts (the pod will trust it)"
+    else
+        echo "WARN  {{host}} not in secrets/known_hosts — before deploying:"
+        echo "        ssh-keyscan -t ed25519 {{host}} >> secrets/known_hosts && just k8s-secrets cern"
+    fi
+    [ $fails -eq 0 ] && echo "all checks passed" || { echo "$fails check(s) failed"; exit 1; }
+
 # ── dev ─────────────────────────────────────────────────────────────────────
 
 # Run the test suite (extra args pass through to pytest).
